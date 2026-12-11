@@ -80,6 +80,7 @@ endif()
 # so daemon/CMakeLists.txt finds it -- a machine that wants only the CLI
 # should not need GLib development files to configure. The root finds what the
 # LIBRARY needs, and both consumers inherit those.
+enable_testing()
 add_subdirectory(lib)
 add_subdirectory(cli)
 add_subdirectory(daemon)

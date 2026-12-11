@@ -15,7 +15,8 @@
 // expectation fails, so it is a check and not just a demo.
 
 import {subtitle, headerSubtitle, formatAge, hasWarning, warningText,
-        componentsFromDbus}
+        componentsFromDbus, isEarbudDevice, pickOtherDevice, otherSubtitle,
+        otherHeaderSubtitle, tileModel, fastPairFromDbus}
     from '../airprobe@scott8420.github.io/format.js';
 
 let failures = 0;
@@ -176,6 +177,116 @@ expect('framing flag defaults false', mapped.left.framingAnomaly, false);
 expect('framing flag read when set',
     componentsFromDbus({left: {Status: 'x', RawLevel: 1, FramingAnomaly: true}})
         .left.framingAnomaly, true);
+
+print('\n--- other earbuds ---');
+
+const AIRPODS = 'AA:BB:CC:DD:EE:FF';
+const A2DP = '0000110b-0000-1000-8000-00805f9b34fb';
+
+function dev(over = {}) {
+    return Object.assign({
+        address: '11:22:33:44:55:66',
+        name: 'JBL Tune Beam',
+        icon: 'audio-headset',
+        connected: true,
+        uuids: [A2DP],
+    }, over);
+}
+const airpodsInBluez = dev({address: AIRPODS.toLowerCase(), name: "Scott's AirPods"});
+
+expect('headset is earbuds', isEarbudDevice(dev()), true);
+expect('headphones is earbuds', isEarbudDevice(dev({icon: 'audio-headphones'})), true);
+expect('disconnected is not', isEarbudDevice(dev({connected: false})), false);
+expect('speaker class, no audio uuid', isEarbudDevice(dev({icon: 'audio-card', uuids: []})), false);
+expect('wrong icon but A2DP sink counts', isEarbudDevice(dev({icon: 'audio-card'})), true);
+expect('HFP only, odd icon',
+    isEarbudDevice(dev({icon: 'phone', uuids: ['0000111E-0000-1000-8000-00805F9B34FB']})), true);
+expect('mouse is not', isEarbudDevice(dev({icon: 'input-mouse', uuids: []})), false);
+expect('no icon, A2DP sink', isEarbudDevice(dev({icon: undefined})), true);
+expect('no icon, no audio uuid',
+    isEarbudDevice(dev({icon: undefined, uuids: ['00001812-0000-1000-8000-00805f9b34fb']})), false);
+
+expect('only AirPods connected -> none',
+    pickOtherDevice([airpodsInBluez], AIRPODS), null);
+expect('AirPods match is case-insensitive',
+    pickOtherDevice([airpodsInBluez], AIRPODS.toLowerCase()), null);
+expect('JBL beside AirPods is picked',
+    pickOtherDevice([airpodsInBluez, dev()], AIRPODS)?.name, 'JBL Tune Beam');
+expect('daemon absent excludes nothing',
+    pickOtherDevice([airpodsInBluez], '')?.name, "Scott's AirPods");
+expect('prefers one that reports battery',
+    pickOtherDevice([dev({address: '00:00:00:00:00:01', name: 'A'}),
+                     dev({address: '00:00:00:00:00:02', name: 'B', percentage: 40})],
+                    AIRPODS)?.name, 'B');
+
+expect('subtitle with battery', otherSubtitle(dev({percentage: 70})), '70%');
+expect('subtitle without battery', otherSubtitle(dev()), 'Connected');
+expect('real 0% is 0%, not "Connected"', otherSubtitle(dev({percentage: 0})), '0%');
+expect('header with battery',
+    otherHeaderSubtitle(dev({percentage: 70, othersCount: 0})), 'Battery 70%');
+expect('header, more than one',
+    otherHeaderSubtitle(dev({percentage: 70, othersCount: 1})),
+    'Battery 70% · 1 more connected');
+
+print('\n--- other earbuds: Fast Pair per-bud battery ---');
+
+// Shaped like the daemon's FastPair entry after recursiveUnpack(), from the
+// real VIBE BUDS reading: L 100, R 90, case 0x7F (no battery in the case).
+const fpEntry = {
+    Name: 'JBL VIBE BUDS', ChannelOpen: true, HaveBattery: true,
+    Status: 'listening on RFCOMM channel 17', ModelId: 'EE59AE',
+    Components: {
+        left:  {Status: 'discharging', Level: 100, RawLevel: 100, Charging: false},
+        right: {Status: 'discharging', Level: 90, RawLevel: 90, Charging: false},
+        case:  {Status: 'unknown', RawLevel: 127, Charging: false},
+    },
+};
+const fp = fastPairFromDbus(fpEntry);
+expect('fast pair: case has no level', fp.components.case.level, undefined);
+const vibe = dev({name: 'JBL VIBE BUDS', percentage: 100, fastPair: fp});
+expect('fast pair beats Battery1 on tile', otherSubtitle(vibe), 'L 100% · R 90%');
+expect('fast pair header, unknown case hidden',
+    otherHeaderSubtitle(Object.assign({othersCount: 0}, vibe)), 'Left 100% · Right 90%');
+const charging = fastPairFromDbus(Object.assign({}, fpEntry, {Components: {
+    left:  {Status: 'charging', Level: 80, RawLevel: 208, Charging: true},
+    right: {Status: 'discharging', Level: 65, RawLevel: 65, Charging: false},
+    case:  {Status: 'discharging', Level: 40, RawLevel: 40, Charging: false},
+}}));
+expect('fast pair header, charging and case',
+    otherHeaderSubtitle(Object.assign({othersCount: 0}, dev({fastPair: charging}))),
+    'Left 80% charging · Right 65% · Case 40%');
+const waiting = fastPairFromDbus(Object.assign({}, fpEntry, {HaveBattery: false, Components: {}}));
+expect('fast pair, no reading yet -> Battery1',
+    otherSubtitle(dev({percentage: 100, fastPair: waiting})), '100%');
+expect('fast pair, no reading, no Battery1',
+    otherSubtitle(dev({fastPair: waiting})), 'Connected');
+expect('fast pair counts as a reading when picking',
+    pickOtherDevice([dev({address: '00:00:00:00:00:01', name: 'A'}),
+                     dev({address: '00:00:00:00:00:02', name: 'B', fastPair: fp})],
+                    AIRPODS)?.name, 'B');
+expect('fastPairFromDbus(undefined)', fastPairFromDbus(undefined), null);
+
+print('\n--- tile model ---');
+
+const jbl = pickOtherDevice([airpodsInBluez, dev({percentage: 70})], AIRPODS);
+const m = tileModel(view(), jbl);
+expect('other wins the title', m.title, 'JBL Tune Beam');
+expect('other wins the subtitle', m.subtitle, '70%');
+expect('AirPods moves to the menu', m.detail, 'AirPods: L 86% · R 83%');
+expect('other is live', m.checked, true);
+expect('shown even without the daemon',
+    tileModel(view({daemonPresent: false}), jbl).visible, true);
+expect('no daemon, menu says so',
+    tileModel(view({daemonPresent: false}), jbl).detail, 'AirPods: airprobed not running');
+
+const a = tileModel(view(), null);
+expect('no other -> AirPods title', a.title, 'AirPods');
+expect('no other -> AirPods subtitle', a.subtitle, 'L 86% · R 83%');
+expect('no other, no daemon -> hidden',
+    tileModel(view({daemonPresent: false}), null).visible, false);
+expect('no other, refusals -> warning detail',
+    tileModel(view({parseRefusals: 1}), null).detail,
+    '1 battery packet was refused by the parser');
 
 print('');
 if (failures) {

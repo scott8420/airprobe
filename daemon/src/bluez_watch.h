@@ -66,6 +66,9 @@ public:
     // disconnected and worth being able to say so.
     using ConnectedFn = std::function<void(bool connected, const std::string& path)>;
 
+    // An empty `mac` means AUTO: the watch picks the AirPods itself from
+    // BlueZ's devices (Apple vendor ID in Modalias plus an audio profile),
+    // preferring one that is connected. See pick_airpods() in the .cpp.
     explicit BluezWatch(std::string mac);
     ~BluezWatch();
 
@@ -80,6 +83,12 @@ public:
     bool start();
 
     bool connected() const { return connected_; }
+
+    // The address being followed: the fixed one, or in auto mode whichever
+    // AirPods were picked last (empty until any are found). Read it inside
+    // the ConnectedFn; it is already updated when that runs.
+    const std::string& mac() const { return mac_; }
+    bool auto_mode() const { return auto_; }
     const std::string& device_path() const { return path_; }
 
 private:
@@ -116,6 +125,7 @@ private:
     void update(bool connected, std::string path);
 
     std::string mac_;        // uppercase, as BlueZ reports addresses
+    bool        auto_ = false;
     std::string path_;
     bool        connected_ = false;
     bool        primed_    = false;   // has update() ever run

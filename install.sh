@@ -8,7 +8,7 @@
 #   ./install.sh uninstall            both
 #   ./install.sh status               what is installed, enabled, running
 #
-#   ./install.sh daemon-install [MAC] just the service
+#   ./install.sh daemon-install [MAC] just the service (MAC optional)
 #   ./install.sh daemon-uninstall
 #   ./install.sh extension-install    just the tile
 #   ./install.sh extension-uninstall
@@ -219,11 +219,16 @@ do_extension_uninstall() {
 # is most of the argument for a script: there is nothing here to think about
 # and four things to get subtly wrong by hand.
 #
-# THE MAC IS THE ONLY THING THIS NEEDS FROM YOU. A bus-activated service has
-# no terminal to type argv into, so the address lives in an EnvironmentFile.
-# Passed once, remembered after -- a second daemon-install with no argument
-# reuses what is already on disk rather than making you find the address
-# again.
+# NO MAC NEEDED. airprobed finds the AirPods itself from BlueZ (Apple vendor
+# ID plus an audio profile), preferring whichever pair is connected. A MAC is
+# only an override, for pinning one pair when several are paired:
+#
+#   ./install.sh install AA:BB:CC:DD:EE:FF
+#
+# It lives in an EnvironmentFile because a bus-activated service has no
+# terminal to type argv into. An install WITHOUT a MAC writes the file with
+# no address, which means automatic -- including over a file that pinned one
+# before, so plain `./install.sh install` always gets you automatic.
 
 current_mac() {
     [[ -f "$CONF" ]] || return 1
@@ -232,17 +237,6 @@ current_mac() {
 
 do_daemon_install() {
     local mac="${1:-}"
-
-    if [[ -z "$mac" ]]; then
-        mac="$(current_mac || true)"
-    fi
-    if [[ -z "$mac" ]]; then
-        red "no MAC address."
-        note "Pass it once and it is remembered:"
-        note "    ./install.sh daemon-install AA:BB:CC:DD:EE:FF"
-        note "Find it with:  bluetoothctl devices"
-        exit 1
-    fi
 
     # ExecStart points at ~/.local/bin, so a tree that has not been built has
     # nothing to install and should say so here rather than at first start.
@@ -256,13 +250,20 @@ do_daemon_install() {
     install -m 755 "$BINARY_SRC" "$BINARY_DEST"
     install -m 644 "$UNIT_SRC"   "$UNIT_DEST"
     install -m 644 "$DBUS_SRC"   "$DBUS_DEST"
-    printf 'AIRPROBE_MAC=%s\n' "$mac" > "$CONF"
+    if [[ -n "$mac" ]]; then
+        printf 'AIRPROBE_MAC=%s\n' "$mac" > "$CONF"
+    else
+        printf '%s\n' \
+            '# Empty: airprobed finds connected AirPods itself.' \
+            '# Set an address to pin one pair, e.g. AIRPROBE_MAC=AA:BB:CC:DD:EE:FF' \
+            'AIRPROBE_MAC=' > "$CONF"
+    fi
 
     bold "installed"
     note "$BINARY_DEST"
     note "$UNIT_DEST"
     note "$DBUS_DEST"
-    note "$CONF   ($mac)"
+    note "$CONF   (${mac:-AirPods found automatically})"
 
     have systemctl || { note "systemctl not found; nothing enabled."; return 0; }
 
@@ -349,7 +350,10 @@ do_status() {
     if have systemctl; then
         note "unit: $(systemctl --user is-enabled airprobed 2>/dev/null || echo 'not installed')/$(systemctl --user is-active airprobed 2>/dev/null || echo inactive)"
     fi
-    [[ -f "$CONF" ]] && note "MAC: $(current_mac)"
+    if [[ -f "$CONF" ]]; then
+        local m; m="$(current_mac || true)"
+        note "AirPods: ${m:-found automatically}"
+    fi
 
     if have gdbus; then
         if gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \

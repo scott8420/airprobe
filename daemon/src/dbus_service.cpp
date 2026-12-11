@@ -36,6 +36,17 @@ namespace {
 // A flat CaseLevel property would have to be 0 or 255 in the case the s2
 // capture actually produced, and 0 is a plausible-looking lie that would sit
 // in a UI indefinitely.
+// FastPair (added for other earbuds, Dec 2026) is keyed by the device's
+// classic address, uppercase, and only lists devices that are connected and
+// offer a Fast Pair Message Stream. Each value:
+//
+//   Name        s     BlueZ alias
+//   ChannelOpen b     message stream is open right now
+//   Status      s     what the channel is doing, in words
+//   ModelId     s     Fast Pair model ID in hex, when the buds sent one
+//   HaveBattery b
+//   Components  v     a{sa{sv}}, same shape and same absent-Level rule as the
+//                     AirPods Components property, plus Charging (b)
 constexpr const char* kIntrospectionXml = R"XML(
 <node>
   <interface name="io.github.scott8420.Airprobe1">
@@ -46,6 +57,7 @@ constexpr const char* kIntrospectionXml = R"XML(
     <property name="HaveBattery"   type="b"       access="read"/>
     <property name="ParseRefusals" type="i"       access="read"/>
     <property name="Components"    type="a{sa{sv}}" access="read"/>
+    <property name="FastPair"      type="a{sa{sv}}" access="read"/>
     <property name="BatteryAgeMs"  type="x"       access="read">
       <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal"
                   value="false"/>
@@ -185,6 +197,42 @@ GVariant* DbusService::components_variant() const
     return g_variant_builder_end(&outer);
 }
 
+GVariant* DbusService::fastpair_variant() const
+{
+    GVariantBuilder outer;
+    g_variant_builder_init(&outer, G_VARIANT_TYPE("a{sa{sv}}"));
+
+    for (const auto& [mac, d] : fastpair_) {
+        GVariantBuilder dev;
+        g_variant_builder_init(&dev, G_VARIANT_TYPE("a{sv}"));
+        g_variant_builder_add(&dev, "{sv}", "Name", g_variant_new_string(d.name.c_str()));
+        g_variant_builder_add(&dev, "{sv}", "ChannelOpen", g_variant_new_boolean(d.channel_open));
+        g_variant_builder_add(&dev, "{sv}", "Status", g_variant_new_string(d.status.c_str()));
+        if (!d.model_id.empty())
+            g_variant_builder_add(&dev, "{sv}", "ModelId", g_variant_new_string(d.model_id.c_str()));
+        g_variant_builder_add(&dev, "{sv}", "HaveBattery", g_variant_new_boolean(d.have_battery));
+
+        GVariantBuilder comps;
+        g_variant_builder_init(&comps, G_VARIANT_TYPE("a{sa{sv}}"));
+        for (const auto& [key, c] : d.components) {
+            GVariantBuilder inner;
+            g_variant_builder_init(&inner, G_VARIANT_TYPE("a{sv}"));
+            const char* status = !c.level ? "unknown"
+                               : c.charging ? "charging" : "discharging";
+            g_variant_builder_add(&inner, "{sv}", "Status", g_variant_new_string(status));
+            if (c.level)
+                g_variant_builder_add(&inner, "{sv}", "Level", g_variant_new_byte(*c.level));
+            g_variant_builder_add(&inner, "{sv}", "RawLevel", g_variant_new_byte(c.raw));
+            g_variant_builder_add(&inner, "{sv}", "Charging", g_variant_new_boolean(c.charging));
+            g_variant_builder_add(&comps, "{sa{sv}}", key.c_str(), &inner);
+        }
+        g_variant_builder_add(&dev, "{sv}", "Components", g_variant_builder_end(&comps));
+
+        g_variant_builder_add(&outer, "{sa{sv}}", mac.c_str(), &dev);
+    }
+    return g_variant_builder_end(&outer);
+}
+
 GVariant* DbusService::get_property(const char* name) const
 {
     const std::string p = name;
@@ -196,6 +244,7 @@ GVariant* DbusService::get_property(const char* name) const
     if (p == "HaveBattery")   return g_variant_new_boolean(state_.have_battery);
     if (p == "ParseRefusals") return g_variant_new_int32(state_.parse_refusals);
     if (p == "Components")    return components_variant();
+    if (p == "FastPair")      return fastpair_variant();
 
     // Live, never cached, never signalled.
     if (p == "BatteryAgeMs")
@@ -259,6 +308,31 @@ void DbusService::publish(const State& s)
                                   "PropertiesChanged", args, &err);
     if (err) {
         spdlog::warn("dbus: PropertiesChanged failed: {}", err->message);
+        g_error_free(err);
+    }
+}
+
+void DbusService::publish_fastpair(const FastPairDevices& d)
+{
+    if (d == fastpair_) return;
+    fastpair_ = d;
+    if (!conn_ || reg_id_ == 0) return;   // anyone connecting later reads it
+
+    GVariantBuilder changed;
+    g_variant_builder_init(&changed, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&changed, "{sv}", "FastPair", fastpair_variant());
+    GVariantBuilder invalidated;
+    g_variant_builder_init(&invalidated, G_VARIANT_TYPE("as"));
+
+    GError* err = nullptr;
+    g_dbus_connection_emit_signal(conn_, nullptr, kObjectPath,
+                                  "org.freedesktop.DBus.Properties",
+                                  "PropertiesChanged",
+                                  g_variant_new("(sa{sv}as)", kInterface,
+                                                &changed, &invalidated),
+                                  &err);
+    if (err) {
+        spdlog::warn("dbus: PropertiesChanged(FastPair) failed: {}", err->message);
         g_error_free(err);
     }
 }

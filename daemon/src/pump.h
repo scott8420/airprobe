@@ -72,6 +72,8 @@ namespace airprobe::daemon {
 class Pump {
 public:
     struct Options {
+        // Empty means AUTO: follow whichever AirPods BlueZ knows, preferring
+        // connected ones. See BluezWatch.
         std::string mac;
         int  tick_ms = 200;
         bool verbose = false;
@@ -115,6 +117,7 @@ private:
     void schedule_retry();
 
     State snapshot() const;
+    void make_session();
     void publish_now();
 
     Options   opts_;
@@ -136,6 +139,10 @@ private:
     // diagnosis verbatim, which is the whole actionable content of a connect
     // failure and would be thrown away by a bare boolean.
     std::string status_ = "starting";
+
+    // The AirPods being served right now: opts_.mac when one was given,
+    // otherwise whatever BluezWatch picked. Empty until something is found.
+    std::string mac_;
 };
 
 } // namespace airprobe::daemon

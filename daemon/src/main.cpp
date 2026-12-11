@@ -23,6 +23,7 @@
 
 #include "battery_provider.h"
 #include "dbus_service.h"
+#include "fastpair_watch.h"
 #include "pump.h"
 
 #include <glib.h>
@@ -41,10 +42,12 @@ void usage()
     std::fputs(
         "airprobed -- Airprobe session daemon\n"
         "\n"
-        "  airprobed <MAC> [options]\n"
+        "  airprobed [MAC] [options]\n"
         "\n"
-        "  <MAC>           classic paired address of the pods\n"
-        "                  (bluetoothctl devices)\n"
+        "  [MAC]           classic paired address of the pods. Optional:\n"
+        "                  without it airprobed follows whichever AirPods\n"
+        "                  BlueZ knows (Apple vendor ID plus an audio\n"
+        "                  profile), preferring connected ones.\n"
         "\n"
         "  --verbose       debug logging, including every packet in both\n"
         "                  directions\n"
@@ -53,13 +56,16 @@ void usage()
         "                  do not register as a BlueZ battery provider, so\n"
         "                  nothing appears in Settings -> Power. airprobed's\n"
         "                  own interface is unaffected.\n"
+        "  --no-fastpair   do not read per-bud battery from other earbuds\n"
+        "                  over Google Fast Pair (see fastpair_watch.h)\n"
         "  --self-test     publish SYNTHETIC snapshots and open no channel.\n"
         "                  Exercises the D-Bus encoding with no hardware.\n"
         "                  Every number it publishes is invented.\n"
         "  --help          this\n"
         "\n"
-        "  <MAC> may also come from AIRPROBE_MAC, which is how the systemd\n"
-        "  unit supplies it. argv wins when both are present.\n"
+        "  [MAC] may also come from AIRPROBE_MAC (the systemd unit reads it\n"
+        "  from ~/.config/airprobe/airprobed.conf). argv wins when both are\n"
+        "  present; neither means automatic.\n"
         "\n"
         "Serves io.github.scott8420.Airprobe on the session bus.\n"
         "Inspect it with:\n"
@@ -88,6 +94,10 @@ int main(int argc, char** argv)
     // the picture while diagnosing something else.
     bool bluez_battery = true;
 
+    // Per-bud battery for OTHER earbuds (JBL and friends) over Google Fast
+    // Pair. On by default; read-only; see fastpair_watch.h.
+    bool fastpair = true;
+
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
 
@@ -95,6 +105,7 @@ int main(int argc, char** argv)
         else if (a == "--verbose" || a == "-v") { opts.verbose = true; }
         else if (a == "--self-test") { opts.self_test = true; }
         else if (a == "--no-bluez-battery") { bluez_battery = false; }
+        else if (a == "--no-fastpair") { fastpair = false; }
         else if (a == "--tick-ms" && i + 1 < argc) {
             opts.tick_ms = std::atoi(argv[++i]);
             if (opts.tick_ms <= 0) {
@@ -127,11 +138,6 @@ int main(int argc, char** argv)
         if (const char* env = std::getenv("AIRPROBE_MAC")) opts.mac = env;
     }
 
-    if (opts.mac.empty() && !opts.self_test) {
-        std::fputs("no MAC given, and AIRPROBE_MAC is not set.\n\n", stderr);
-        usage();
-        return 2;
-    }
 
     spdlog::set_level(opts.verbose ? spdlog::level::debug : spdlog::level::info);
     spdlog::set_pattern("[%H:%M:%S.%e] %^%l%$ %v");
@@ -147,14 +153,22 @@ int main(int argc, char** argv)
     // such label and no room for one: a synthetic 91% pushed through BlueZ
     // would reach GNOME Settings indistinguishable from a reading. The one
     // place the fake data must not go is the one place it cannot be marked.
+    // Created once the pods' address is known -- at once when it was given,
+    // or when auto mode first finds a pair -- and recreated if auto mode
+    // moves to a different pair, since the provider's object is per device.
     std::unique_ptr<BatteryProvider> provider;
-    if (bluez_battery && !opts.self_test) {
-        provider = std::make_unique<BatteryProvider>(opts.mac);
-        if (!provider->start()) provider.reset();   // said why; carry on
-    }
+    std::string provider_mac;
+    const bool want_provider = bluez_battery && !opts.self_test;
 
-    Pump pump(opts, [&service, &provider](const State& s) {
+    Pump pump(opts, [&service, &provider, &provider_mac, want_provider](const State& s) {
         service.publish(s);
+        if (!want_provider || s.address.empty()) return;
+        if (s.address != provider_mac) {
+            provider.reset();
+            provider_mac = s.address;      // set even on failure: no retry storm
+            provider = std::make_unique<BatteryProvider>(s.address);
+            if (!provider->start()) provider.reset();   // said why; carry on
+        }
         if (provider) provider->publish(s);
     });
     service.set_age_source([&pump] { return pump.battery_age_ms(); });
@@ -170,6 +184,15 @@ int main(int argc, char** argv)
     g_unix_signal_add(SIGTERM, on_signal, loop);
 
     pump.start();
+
+    // Never under --self-test: that mode promises to open no channel.
+    std::unique_ptr<FastPairWatch> fp;
+    if (fastpair && !opts.self_test) {
+        fp = std::make_unique<FastPairWatch>(opts.mac, [&service](const FastPairDevices& d) {
+            service.publish_fastpair(d);
+        });
+        if (!fp->start()) fp.reset();   // said why; carry on
+    }
 
     g_main_loop_run(loop);
     g_main_loop_unref(loop);

@@ -12,9 +12,19 @@
 //
 // This code runs INSIDE the compositor process. A synchronous D-Bus call here
 // freezes the desktop -- not the extension, the desktop. So: no call_sync, no
-// new_sync, no L2CAP, no Bluetooth of any kind. Every reading in this file
-// arrives asynchronously from airprobed, which does all the waiting in its
-// own process where waiting is free.
+// new_sync, no L2CAP, no Bluetooth sockets. The AirPods reading arrives
+// asynchronously from airprobed, which does all the waiting in its own
+// process where waiting is free.
+//
+// --- THE ONE EXCEPTION TO "NO BLUETOOTH": READING BLUEZ'S OBJECTS ----------
+//
+// When some other pair of earbuds (JBL and the like) is connected, the tile
+// shows that device instead. Those need no daemon: BlueZ already publishes
+// their name and, when the device reports one, an org.bluez.Battery1
+// percentage on the system bus. So this file holds one async
+// DBusObjectManagerClient on org.bluez -- still nothing synchronous, still no
+// socket, just properties BlueZ is already broadcasting. DO_NOT_AUTO_START
+// for the same reason as below: a tile must never start a Bluetooth service.
 //
 // --- WHY A NAME WATCH AND NOT JUST A PROXY --------------------------------
 //
@@ -49,12 +59,16 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as QuickSettings from 'resource:///org/gnome/shell/ui/quickSettings.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import {subtitle, headerSubtitle, hasWarning, warningText, componentsFromDbus}
+import {componentsFromDbus, fastPairFromDbus, pickOtherDevice, tileModel}
     from './format.js';
 
 const BUS_NAME   = 'io.github.scott8420.Airprobe';
 const OBJECT_PATH = '/io/github/scott8420/Airprobe';
 const INTERFACE  = 'io.github.scott8420.Airprobe1';
+
+const BLUEZ_NAME    = 'org.bluez';
+const BLUEZ_DEVICE  = 'org.bluez.Device1';
+const BLUEZ_BATTERY = 'org.bluez.Battery1';
 
 // How often to re-render while the reading is STALE. Only while stale: a live
 // reading re-renders when PropertiesChanged says so, and a dead one never
@@ -128,22 +142,21 @@ class AirprobeToggle extends QuickSettings.QuickMenuToggle {
         this.menu.addMenuItem(this._detail);
     }
 
-    // `view` is the plain object format.js documents.
-    render(view) {
-        this.visible = view.daemonPresent;
-        this.subtitle = subtitle(view);
-        this.menu.setHeader(this._iconName, 'AirPods', headerSubtitle(view));
+    // `model` is tileModel()'s result; every word was decided in format.js.
+    render(model) {
+        this.visible = model.visible;
+        this.title = model.title;
+        this.subtitle = model.subtitle;
+        this.menu.setHeader(this._iconName, model.headerTitle,
+                            model.headerSubtitle);
 
         // Accent ON means "these numbers are live". Off means stale, absent,
         // or not connected. It is a statement about the reading, not a switch
         // the user owns -- which is why nothing here reacts to a click.
-        this.checked = view.channelOpen && view.haveBattery;
+        this.checked = model.checked;
 
-        const warn = hasWarning(view);
-        this._warningIcon.visible = warn;
-        this._detail.label.text = warn
-            ? warningText(view)
-            : `Phase: ${view.phase}`;
+        this._warningIcon.visible = model.warning;
+        this._detail.label.text = model.detail;
     }
 });
 
@@ -163,6 +176,12 @@ class AirprobeIndicator extends QuickSettings.SystemIndicator {
         this._staleTimer = 0;
         this._cancellable = new Gio.Cancellable();
         this._ageMs = -1;
+        this._daemonPresent = false;
+
+        // BlueZ, for other earbuds. See the header comment.
+        this._bluez = null;
+        this._bluezIds = [];
+        this._startBluez();
 
         this._watchId = Gio.bus_watch_name(
             Gio.BusType.SESSION, BUS_NAME,
@@ -199,6 +218,101 @@ class AirprobeIndicator extends QuickSettings.SystemIndicator {
                                               () => this._refresh());
                 this._refresh();
             });
+    }
+
+    _startBluez() {
+        Gio.DBusObjectManagerClient.new(
+            Gio.DBus.system,
+            Gio.DBusObjectManagerClientFlags.DO_NOT_AUTO_START,
+            BLUEZ_NAME, '/', null,
+            this._cancellable,
+            (obj, res) => {
+                let manager;
+                try {
+                    manager = Gio.DBusObjectManagerClient.new_finish(res);
+                } catch (e) {
+                    // No BlueZ is not an error worth more than a log line:
+                    // the AirPods view still works without it.
+                    if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                        logError(e, 'airprobe: could not watch BlueZ');
+                    return;
+                }
+                if (this._cancellable.is_cancelled())
+                    return;
+                this._bluez = manager;
+                // Devices come and go, Battery1 appears some seconds after
+                // connect, Connected and Percentage change in place. All of
+                // it is one re-render. The manager also clears and refills
+                // itself if bluetoothd restarts.
+                const redraw = () => this._render(this._daemonPresent);
+                for (const sig of ['object-added', 'object-removed',
+                    'interface-added', 'interface-removed',
+                    'interface-proxy-properties-changed',
+                    'notify::name-owner'])
+                    this._bluezIds.push(manager.connect(sig, redraw));
+                redraw();
+            });
+    }
+
+    // BlueZ's Device1 objects as the plain objects format.js expects.
+    //
+    // Each device also gets airprobed's Fast Pair per-bud reading, when the
+    // daemon has one for that address (its FastPair property). That arrives
+    // on the session-bus proxy we already hold, so it costs no extra call;
+    // a change to it fires g-properties-changed and lands back in _render.
+    _bluezDevices() {
+        if (!this._bluez)
+            return [];
+        const fastPair = this._cached('FastPair', {});
+        const devices = [];
+        for (const obj of this._bluez.get_objects()) {
+            const dev = obj.get_interface(BLUEZ_DEVICE);
+            if (!dev)
+                continue;
+            const prop = name => {
+                const v = dev.get_cached_property(name);
+                return v ? v.recursiveUnpack() : undefined;
+            };
+            const d = {
+                address: prop('Address'),
+                name: prop('Alias') ?? prop('Name'),
+                icon: prop('Icon'),
+                connected: prop('Connected') === true,
+                uuids: prop('UUIDs') ?? [],
+            };
+            const pct = obj.get_interface(BLUEZ_BATTERY)
+                ?.get_cached_property('Percentage');
+            if (pct)
+                d.percentage = pct.recursiveUnpack();
+            const fp = fastPairFromDbus(fastPair[(d.address ?? '').toUpperCase()]);
+            if (fp)
+                d.fastPair = fp;
+            devices.push(d);
+        }
+        return devices;
+    }
+
+    // One journal line each time the choice changes, never per render, so
+    // `journalctl --user -b | grep airprobe` says what the tile saw and why.
+    _logPick(devices, other) {
+        const fp = other?.fastPair;
+        const fpText = fp
+            ? ['left', 'right'].map(k => fp.components[k]?.level ?? '-').join('/')
+            : 'none';
+        const key = other ? `${other.address}/${other.percentage}/${fpText}` : 'none';
+        if (key === this._lastPick)
+            return;
+        this._lastPick = key;
+        const seen = devices
+            .filter(d => d.connected)
+            .map(d => `${d.name ?? '?'} [${d.address}] icon=${d.icon ?? 'none'} ` +
+                      `battery=${d.percentage ?? 'none'}` +
+                      (d.fastPair ? ` fastpair=${d.fastPair.status || '?'}` : ''))
+            .join('; ');
+        console.log(`airprobe: bluez ${this._bluez ? 'watched' : 'NOT watched'}; ` +
+                    `connected: ${seen || 'none'}; tile shows: ` +
+                    `${other ? other.name : 'AirPods'}` +
+                    (other?.fastPair ? ` (fast pair L/R ${fpText})` : ''));
     }
 
     _onVanished() {
@@ -249,6 +363,7 @@ class AirprobeIndicator extends QuickSettings.SystemIndicator {
     }
 
     _render(daemonPresent) {
+        this._daemonPresent = daemonPresent;
         const view = {
             daemonPresent,
             phase: this._cached('Phase', 'closed'),
@@ -260,7 +375,11 @@ class AirprobeIndicator extends QuickSettings.SystemIndicator {
             components: componentsFromDbus(this._cached('Components', {})),
         };
 
-        this._toggle.render(view);
+        const devices = this._bluezDevices();
+        const other = pickOtherDevice(devices,
+            daemonPresent ? this._cached('Address', '') : '');
+        this._logPick(devices, other);
+        this._toggle.render(tileModel(view, other));
 
         // Re-tick only while there is an ageing number on screen.
         const needsTimer = daemonPresent && view.haveBattery && !view.channelOpen;
@@ -287,6 +406,11 @@ class AirprobeIndicator extends QuickSettings.SystemIndicator {
             this._watchId = 0;
         }
         this._dropProxy();
+        if (this._bluez) {
+            this._bluezIds.forEach(id => this._bluez.disconnect(id));
+            this._bluezIds = [];
+            this._bluez = null;
+        }
         this.quickSettingsItems.forEach(item => item.destroy());
         super.destroy();
     }

@@ -18,6 +18,7 @@ add_library(airprobe_lib STATIC
   src/aap_protocol.cpp
   src/aap_battery.cpp
   src/session.cpp
+  src/fastpair_stream.cpp
 )
 
 # libairprobe.a, not libairprobe_lib.a. The CMake target name has the suffix
@@ -38,3 +39,9 @@ target_link_libraries(airprobe_lib PUBLIC ${AIRPROBE_BLUEZ} spdlog::spdlog)
 
 # An alias so consumers read as airprobe::lib rather than a bare global name.
 add_library(airprobe::lib ALIAS airprobe_lib)
+
+# Parser check for the Fast Pair Message Stream, against captured bytes. No
+# hardware, no bus: `ctest --test-dir build` or ./build/lib/fastpair-check.
+add_executable(fastpair-check tests/fastpair_check.cpp)
+target_link_libraries(fastpair-check PRIVATE airprobe::lib)
+add_test(NAME fastpair-check COMMAND fastpair-check)

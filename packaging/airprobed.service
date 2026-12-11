@@ -7,11 +7,16 @@
 #   cp packaging/airprobed.service ~/.config/systemd/user/
 #   cp packaging/io.github.scott8420.Airprobe.service \
 #      ~/.local/share/dbus-1/services/
+#   # optional -- without it airprobed finds the AirPods itself:
 #   echo 'AIRPROBE_MAC=AA:BB:CC:DD:EE:FF' > ~/.config/airprobe/airprobed.conf
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now airprobed
 #
 # Logs: journalctl --user -u airprobed -f
+#
+# The MAC is optional (Dec 2026): with none, airprobed follows whichever
+# AirPods BlueZ knows, preferring connected ones. The leading '-' on
+# EnvironmentFile lets the unit start with no file at all.
 #
 # WHY THE MAC LIVES IN AN ENVIRONMENT FILE. A D-Bus-activated service is
 # started by the bus, not by a terminal, so there is nobody to type argv. The
@@ -36,7 +41,7 @@ After=bluetooth.target
 Type=dbus
 BusName=io.github.scott8420.Airprobe
 
-EnvironmentFile=%h/.config/airprobe/airprobed.conf
+EnvironmentFile=-%h/.config/airprobe/airprobed.conf
 ExecStart=%h/.local/bin/airprobed
 
 # on-failure, not always. A clean exit means SIGTERM was delivered and the

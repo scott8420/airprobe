@@ -36,7 +36,29 @@ Three parts, each usable without the ones above it:
 | `libairprobe` | the protocol: socket, handshake, packet parsing. No terminal, no argv. |
 | `airprobed` | user daemon. Publishes `io.github.scott8420.Airprobe1` on the session bus and registers a BlueZ battery provider on the system bus. |
 | `airprobe` | a CLI probe that connects, dumps every byte both ways, and writes a transcript. |
-| shell extension | a Quick Settings tile. A pure reader of the session-bus interface; does no Bluetooth work at all. |
+| shell extension | a Quick Settings tile. Reads the session-bus interface, plus BlueZ's device objects for other earbuds; opens no Bluetooth sockets. |
+
+## Other earbuds
+
+When some other pair of Bluetooth earbuds or a headset is connected (JBL,
+Sony, anything BlueZ calls `audio-headset` or `audio-headphones`), the tile
+switches to that device: its name as the title, and its battery from
+`org.bluez.Battery1` when the device reports one, or "Connected" when it does
+not. The AirPods line moves into the tile's menu. This needs no daemon; the
+extension reads BlueZ's objects on the system bus, asynchronously.
+
+**Per-bud battery over Google Fast Pair.** Many non-Apple earbuds (JBL VIBE
+BUDS among them) implement Google Fast Pair, whose Message Stream is an
+RFCOMM channel on which the buds push each bud's level and a charging flag.
+When airprobed is running it opens that channel for any connected device that
+advertises the Message Stream UUID (`df21fe2c-2515-4fdb-8886-f12c4d67927c`),
+finds the channel over SDP, and **only reads**: on the VIBE BUDS, writing to
+that channel made them drop the Bluetooth link. The tile then shows
+`L 100% · R 90%` instead of BlueZ's single number (which on those buds flips
+between the two buds). Levels arrive in whatever steps the buds use; the
+VIBE BUDS use 10%. Turn it off with `airprobed --no-fastpair`.
+
+The parser is checked against captured bytes with `ctest --test-dir build`.
 
 ## Status
 
@@ -64,10 +86,15 @@ and back in) or `setcap cap_net_raw,cap_net_admin+eip` on the binary.
 ## Installing
 
 ```
-./install.sh install AA:BB:CC:DD:EE:FF      # your device's address
+./install.sh install
 ```
 
-Find the address with `bluetoothctl devices`. That installs the systemd user
+No address needed: airprobed finds the AirPods itself from BlueZ (Apple
+vendor ID `004C` in the device's Modalias, plus an audio profile, so a paired
+iPhone or Mac is not mistaken for them), preferring whichever pair is
+connected. To pin one pair when several are paired, pass its address:
+`./install.sh install AA:BB:CC:DD:EE:FF` (find it with `bluetoothctl
+devices`). That installs the systemd user
 service, the D-Bus activation file and the GNOME extension, then reports what
 took. `./install.sh status` afterwards, and `./install.sh uninstall` to undo it.
 Nothing needs root.
@@ -113,6 +140,7 @@ read-only.
 | `ParseRefusals` | `i` | packets whose shape the parser refused |
 | `Components` | `a{sa{sv}}` | keyed `left` / `right` / `case` |
 | `BatteryAgeMs` | `x` | `EmitsChangedSignal=false` — read it live, never cache it |
+| `FastPair` | `a{sa{sv}}` | other earbuds, keyed by classic address: `Name`, `ChannelOpen`, `Status`, `ModelId`, `HaveBattery`, `Components` (same shape as above, plus `Charging`) |
 
 A missing key in `Components` means the component was not in the packet. A
 present key with no `Level` means it was there and unreadable. Neither is 0%.

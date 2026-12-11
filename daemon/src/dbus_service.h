@@ -31,6 +31,7 @@
 // Two connections, one process. That is a real piece of work and it is
 // deliberately not in M1.
 
+#include "fastpair_watch.h"
 #include "state.h"
 
 #include <gio/gio.h>
@@ -73,6 +74,12 @@ public:
     // roughly never.
     void publish(const State& s);
 
+    // Per-bud battery for other (non-AirPods) earbuds, read over Google Fast
+    // Pair. Separate from publish() because it comes from a separate source
+    // with its own lifecycle; emits PropertiesChanged for FastPair only when
+    // it differs.
+    void publish_fastpair(const FastPairDevices& d);
+
     // The snapshot currently on the bus.
     const State& state() const { return state_; }
 
@@ -87,6 +94,7 @@ private:
 
     GVariant* get_property(const char* name) const;
     GVariant* components_variant() const;
+    GVariant* fastpair_variant() const;
     void emit_changed(GVariant* changed);
 
     GDBusNodeInfo*   node_ = nullptr;
@@ -99,6 +107,8 @@ private:
                                 // first one emits nothing (there is no
                                 // previous value for anything to differ from)
     AgeFn age_;
+
+    FastPairDevices fastpair_;
 };
 
 } // namespace airprobe::daemon

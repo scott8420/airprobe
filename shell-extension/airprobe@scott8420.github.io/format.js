@@ -188,9 +188,194 @@ export function componentsFromDbus(raw) {
             rawLevel: dict.RawLevel ?? 0,
             framingAnomaly: dict.FramingAnomaly === true,
         };
+        if (dict.Charging === true)
+            c.charging = true;
         if (dict.Level !== undefined && dict.Level !== null)
             c.level = dict.Level;
         out[key] = c;
     }
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// OTHER EARBUDS
+//
+// When some other pair of Bluetooth earbuds or a headset is connected -- JBL,
+// Sony, anything BlueZ knows about -- the tile shows THAT device instead of
+// the AirPods. Whatever is in your ears is what you want the number for.
+//
+// Those devices do not speak AAP, so there is no per-pod split: the most
+// BlueZ offers is org.bluez.Battery1, one byte, and only when the device
+// reports it (HFP battery indicators or the GATT Battery Service). A device
+// that reports nothing gets the word "Connected", never an invented 0%.
+//
+// The input here is a plain object per BlueZ Device1 object, built by
+// extension.js from the system bus:
+//
+//   { address, name, icon, connected, uuids: [..], percentage? }
+//
+// `percentage` is absent when the object has no Battery1 interface.
+//
+// `fastPair`, when present, is airprobed's per-bud reading for this device
+// over Google Fast Pair (the daemon's FastPair property, see
+// fastpair_watch.h), already through fastPairFromDbus():
+//
+//   { channelOpen, haveBattery, status, components: {left?, right?, case?} }
+//
+// It beats `percentage` whenever it has a bud level: BlueZ's Battery1 is one
+// byte that flips between the two buds, Fast Pair gives both.
+
+// Profiles that mean "this thing plays audio into your ears":
+// A2DP sink, HFP hands-free, HSP headset.
+const EARBUD_UUIDS = [
+    '0000110b-0000-1000-8000-00805f9b34fb',   // A2DP Audio Sink
+    '0000111e-0000-1000-8000-00805f9b34fb',   // Handsfree (HFP HF)
+    '00001108-0000-1000-8000-00805f9b34fb',   // Headset (HSP HS)
+];
+
+// BlueZ derives Icon from the Class of Device. These two are the classes an
+// earbud or headset reports; 'audio-card' is a speaker or a car and is not
+// what this tile is for.
+const EARBUD_ICONS = ['audio-headset', 'audio-headphones'];
+
+function sameAddress(a, b) {
+    return !!a && !!b && a.toUpperCase() === b.toUpperCase();
+}
+
+export function isEarbudDevice(dev) {
+    if (!dev || !dev.connected)
+        return false;
+    if (EARBUD_ICONS.includes(dev.icon))
+        return true;
+    // Icon is only BlueZ's guess from the Class of Device, and earbuds get
+    // it wrong often enough (missing, or 'audio-card') that it cannot be the
+    // only test. What the device says it can do is the better evidence: if
+    // it takes A2DP audio or speaks hands-free, it is something you listen
+    // to. That also lets a speaker through, which is the right side to err
+    // on -- a tile showing your speaker beats one saying "Not connected".
+    const uuids = (dev.uuids ?? []).map(u => u.toLowerCase());
+    return EARBUD_UUIDS.some(u => uuids.includes(u));
+}
+
+function hasPercentage(dev) {
+    return dev.percentage !== undefined && dev.percentage !== null;
+}
+
+// The Fast Pair components when they carry at least one bud level, else null.
+function fastPairPods(dev) {
+    const fp = dev?.fastPair;
+    if (!fp || !fp.haveBattery)
+        return null;
+    return anyPodReading(fp.components) ? fp.components : null;
+}
+
+function hasReading(dev) {
+    return !!fastPairPods(dev) || hasPercentage(dev);
+}
+
+// One FastPair dict entry from the bus (recursiveUnpack()ed) as format.js's
+// shape. Same no-invented-Level rule as componentsFromDbus.
+export function fastPairFromDbus(entry) {
+    if (!entry)
+        return null;
+    return {
+        channelOpen: entry.ChannelOpen === true,
+        haveBattery: entry.HaveBattery === true,
+        status: entry.Status ?? '',
+        components: componentsFromDbus(entry.Components),
+    };
+}
+
+// The one non-AirPods device to show, or null. `airpodsAddress` is the
+// daemon's Address property -- the AirPods are a BlueZ headset too, and
+// without this they would be shown as their own "other" device. When the
+// daemon is not running the address is unknown and nothing is excluded,
+// which at worst shows the AirPods under their BlueZ name.
+//
+// Several at once is rare; prefer one that reports a battery, then sort by
+// address so the choice does not flicker between renders.
+export function pickOtherDevice(devices, airpodsAddress) {
+    const candidates = (devices ?? [])
+        .filter(d => isEarbudDevice(d) && !sameAddress(d.address, airpodsAddress));
+    if (!candidates.length)
+        return null;
+    candidates.sort((a, b) => {
+        const pa = hasReading(a) ? 0 : 1;
+        const pb = hasReading(b) ? 0 : 1;
+        if (pa !== pb)
+            return pa - pb;
+        return (a.address ?? '').localeCompare(b.address ?? '');
+    });
+    return Object.assign({}, candidates[0], {othersCount: candidates.length - 1});
+}
+
+export function otherName(dev) {
+    return dev.name || dev.address || 'Headphones';
+}
+
+// A bud level for the roomy header line: "100%", "90% charging", or the dash.
+function budText(c) {
+    const t = levelText(c);
+    return c?.charging && t !== DASH ? `${t} charging` : t;
+}
+
+export function otherSubtitle(dev) {
+    const pods = fastPairPods(dev);
+    if (pods)
+        return `L ${levelText(pods.left)} ${SEP} R ${levelText(pods.right)}`;
+    return hasPercentage(dev) ? `${dev.percentage}%` : 'Connected';
+}
+
+export function otherHeaderSubtitle(dev) {
+    const pods = fastPairPods(dev);
+    let base;
+    if (pods) {
+        base = `Left ${budText(pods.left)} ${SEP} Right ${budText(pods.right)}`;
+        // Only when the case actually reports; a case with no battery sends
+        // "unknown" forever and a permanent dash would read as a fault.
+        if (pods.case?.level !== undefined && pods.case?.level !== null)
+            base += ` ${SEP} Case ${budText(pods.case)}`;
+    } else if (hasPercentage(dev)) {
+        base = `Battery ${dev.percentage}%`;
+    } else {
+        base = 'Connected · this device does not report its battery';
+    }
+    if (dev.othersCount > 0)
+        return `${base} ${SEP} ${dev.othersCount} more connected`;
+    return base;
+}
+
+// ---------------------------------------------------------------------------
+// Everything the tile shows, in one object, so extension.js only assigns.
+//
+// `other` is pickOtherDevice()'s result. When it is set it wins, and the
+// AirPods state moves down into the menu's detail line so it is not lost.
+export function tileModel(view, other) {
+    if (other) {
+        const name = otherName(other);
+        return {
+            visible: true,
+            title: name,
+            subtitle: otherSubtitle(other),
+            headerTitle: name,
+            headerSubtitle: otherHeaderSubtitle(other),
+            // Live: BlueZ withdraws the object when the device disconnects.
+            checked: true,
+            warning: false,
+            detail: view.daemonPresent
+                ? `AirPods: ${subtitle(view)}`
+                : 'AirPods: airprobed not running',
+        };
+    }
+    const warn = hasWarning(view);
+    return {
+        visible: view.daemonPresent,
+        title: 'AirPods',
+        subtitle: subtitle(view),
+        headerTitle: 'AirPods',
+        headerSubtitle: headerSubtitle(view),
+        checked: view.channelOpen && view.haveBattery,
+        warning: warn,
+        detail: warn ? warningText(view) : `Phase: ${view.phase}`,
+    };
 }

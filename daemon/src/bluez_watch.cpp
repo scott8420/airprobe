@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <vector>
 
 namespace airprobe::daemon {
 
@@ -27,9 +28,45 @@ std::string upper(std::string s)
     return s;
 }
 
+// --- AUTO MODE: WHICH DEVICE IS "THE AIRPODS" ------------------------------
+//
+// Apple's Bluetooth SIG company ID is 0x004C, and BlueZ publishes it in
+// Device1.Modalias as "bluetooth:v004Cp<product>d<version>" (taken from the
+// device's PnP Information record). That alone also matches a paired iPhone,
+// iPad or Mac, so it must ALSO offer an audio-sink profile: A2DP sink or HFP
+// hands-free. Phones and Macs are audio SOURCES and offer neither.
+constexpr const char* kA2dpSink = "0000110b-0000-1000-8000-00805f9b34fb";
+constexpr const char* kHfpHf    = "0000111e-0000-1000-8000-00805f9b34fb";
+
+bool looks_like_airpods(GVariant* dev)
+{
+    const gchar* modalias = nullptr;
+    if (!g_variant_lookup(dev, "Modalias", "&s", &modalias) || !modalias)
+        return false;
+    if (upper(modalias).rfind("BLUETOOTH:V004C", 0) != 0)
+        return false;
+
+    bool audio = false;
+    GVariant* uuids = g_variant_lookup_value(dev, "UUIDs", G_VARIANT_TYPE("as"));
+    if (uuids) {
+        GVariantIter it;
+        const gchar* u;
+        g_variant_iter_init(&it, uuids);
+        while (g_variant_iter_next(&it, "&s", &u)) {
+            std::string s = u;
+            std::transform(s.begin(), s.end(), s.begin(),
+                           [](unsigned char ch) { return std::tolower(ch); });
+            if (s == kA2dpSink || s == kHfpHf) audio = true;
+        }
+        g_variant_unref(uuids);
+    }
+    return audio;
+}
+
 } // namespace
 
-BluezWatch::BluezWatch(std::string mac) : mac_(upper(std::move(mac))) {}
+BluezWatch::BluezWatch(std::string mac)
+    : mac_(upper(std::move(mac))), auto_(mac_.empty()) {}
 
 BluezWatch::~BluezWatch()
 {
@@ -131,13 +168,23 @@ void BluezWatch::rescan()
     std::string found_path;
     bool found_connected = false;
 
+    // Auto mode: every Apple audio device BlueZ knows, as (address, path,
+    // connected). Picked from after the loop.
+    struct Candidate { std::string mac, path; bool connected; };
+    std::vector<Candidate> candidates;
+
     g_variant_iter_init(&it, objects);
     while (g_variant_iter_next(&it, "{&o@a{sa{sv}}}", &obj_path, &ifaces)) {
         GVariant* dev = g_variant_lookup_value(ifaces, kDeviceIface,
                                                G_VARIANT_TYPE("a{sv}"));
         if (dev) {
             const gchar* addr = nullptr;
-            if (g_variant_lookup(dev, "Address", "&s", &addr) && addr
+            if (auto_ && g_variant_lookup(dev, "Address", "&s", &addr) && addr
+                && looks_like_airpods(dev)) {
+                gboolean c = FALSE;
+                g_variant_lookup(dev, "Connected", "b", &c);
+                candidates.push_back({upper(addr), obj_path, c == TRUE});
+            } else if (!auto_ && g_variant_lookup(dev, "Address", "&s", &addr) && addr
                 && upper(addr) == mac_) {
                 found_path = obj_path;
                 gboolean c = FALSE;
@@ -149,13 +196,39 @@ void BluezWatch::rescan()
             g_variant_unref(dev);
         }
         g_variant_unref(ifaces);
-        if (!found_path.empty()) break;
+        if (!auto_ && !found_path.empty()) break;
     }
 
     g_variant_unref(objects);
     g_variant_unref(reply);
 
-    if (found_path.empty()) {
+    if (auto_) {
+        // Connected beats not; then stay with the pair already followed, so
+        // the cache is not thrown away for no reason; then lowest address, so
+        // the choice is stable across restarts.
+        std::sort(candidates.begin(), candidates.end(),
+                  [this](const Candidate& a, const Candidate& b) {
+                      if (a.connected != b.connected) return a.connected;
+                      if ((a.mac == mac_) != (b.mac == mac_)) return a.mac == mac_;
+                      return a.mac < b.mac;
+                  });
+        if (candidates.empty()) {
+            if (!primed_ || !path_.empty())
+                spdlog::warn("bluez: no AirPods paired with this machine yet "
+                             "(looking for Apple vendor ID 004C with an audio "
+                             "profile). Pair them and they will be picked up.");
+        } else {
+            const Candidate& pick = candidates.front();
+            if (pick.mac != mac_)
+                spdlog::info("bluez: following AirPods {} ({}{})", pick.mac,
+                             pick.path, candidates.size() > 1
+                                 ? ", " + std::to_string(candidates.size()) + " pairs known"
+                                 : std::string());
+            mac_ = pick.mac;
+            found_path = pick.path;
+            found_connected = pick.connected;
+        }
+    } else if (found_path.empty()) {
         spdlog::warn("bluez: {} is not a known device. Pair it first: "
                      "`bluetoothctl` then `devices`.", mac_);
     }
@@ -178,15 +251,22 @@ void BluezWatch::on_props_changed(GDBusConnection*, const gchar*,
                                   const gchar*, GVariant* params, gpointer user)
 {
     auto* self = static_cast<BluezWatch*>(user);
-    if (self->path_.empty() || self->path_ != object_path) return;
-
     GVariant* changed = g_variant_get_child_value(params, 1);
     gboolean c = FALSE;
-    if (g_variant_lookup(changed, "Connected", "b", &c)) {
+    const bool has_connected = g_variant_lookup(changed, "Connected", "b", &c);
+    g_variant_unref(changed);
+    if (!has_connected) return;
+
+    if (!self->path_.empty() && self->path_ == object_path) {
         spdlog::info("bluez: {} Connected -> {}", object_path, c ? "true" : "false");
         self->update(c, self->path_);
     }
-    g_variant_unref(changed);
+
+    // Auto mode: some OTHER device connected or disconnected, and it may be
+    // a different pair of AirPods. One scan settles which pair to follow;
+    // when it is the same pair, update() sees no change and stays quiet.
+    if (self->auto_ && (self->path_ != object_path || !c))
+        self->rescan_soon();
 }
 
 void BluezWatch::on_interfaces_changed(GDBusConnection*, const gchar*,

@@ -24,6 +24,7 @@ add_executable(airprobed
   src/bluez_watch.cpp
   src/dbus_service.cpp
   src/battery_provider.cpp
+  src/fastpair_watch.cpp
 )
 
 target_link_libraries(airprobed PRIVATE airprobe::lib PkgConfig::GIO)

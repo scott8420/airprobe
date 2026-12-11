@@ -55,7 +55,7 @@ void Pump::run_self_test()
                  "and no number here came from any hardware.");
 
     State s;
-    s.address      = opts_.mac.empty() ? "00:00:00:00:00:00" : opts_.mac;
+    s.address      = mac_.empty() ? "00:00:00:00:00:00" : mac_;
     s.phase        = "listening";
     s.channel_open = true;
     s.status       = "SELF TEST -- synthetic data, not a reading";
@@ -78,7 +78,7 @@ int Pump::self_test_trampoline(void* self)
     auto* p = static_cast<Pump*>(self);
 
     State s;
-    s.address      = p->opts_.mac.empty() ? "00:00:00:00:00:00" : p->opts_.mac;
+    s.address      = p->mac_.empty() ? "00:00:00:00:00:00" : p->mac_;
     s.phase        = "listening";
     s.channel_open = true;
     s.status       = "SELF TEST -- synthetic data, not a reading";
@@ -106,12 +106,8 @@ int Pump::self_test_trampoline(void* self)
 namespace { constexpr int kRetryMs[] = { 1000, 2000, 4000 }; }
 constexpr int kMaxAttempts = static_cast<int>(std::size(kRetryMs));
 
-void Pump::start()
+void Pump::make_session()
 {
-    if (opts_.self_test) { run_self_test(); return; }
-
-    // The Session is created once and reused across every connect for the
-    // life of the process. It is the cache.
     session_ = std::make_unique<Session>(SessionConfig::defaults());
 
     if (opts_.verbose) {
@@ -131,6 +127,18 @@ void Pump::start()
             }
         });
     }
+}
+
+void Pump::start()
+{
+    mac_ = opts_.mac;
+    if (opts_.self_test) { run_self_test(); return; }
+
+    // The Session is created once and reused across every connect for the
+    // life of the process. It is the cache. (The one exception: auto mode
+    // switching to a DIFFERENT pair of AirPods, whose battery the old cache
+    // says nothing about. See on_bluez.)
+    make_session();
 
     watch_ = std::make_unique<BluezWatch>(opts_.mac);
     watch_->on_connected([this](bool c, const std::string& p) { on_bluez(c, p); });
@@ -159,6 +167,17 @@ void Pump::on_bluez(bool connected, const std::string& path)
     attempts_ = 0;
     if (retry_id_) { g_source_remove(retry_id_); retry_id_ = 0; }
 
+    // Auto mode may have moved to a different pair of AirPods. Let go of the
+    // old pair's channel and cache; a reading from them is not a reading
+    // from these.
+    if (watch_ && watch_->mac() != mac_) {
+        if (!mac_.empty()) {
+            if (session_ && session_->is_open()) detach("switching to other AirPods");
+            make_session();
+        }
+        mac_ = watch_->mac();
+    }
+
     if (connected) {
         spdlog::info("bluez: pods are on this machine ({})",
                      path.empty() ? "no path" : path.c_str());
@@ -182,9 +201,16 @@ void Pump::attach()
 {
     if (!session_ || session_->is_open()) return;
 
+    if (mac_.empty()) {
+        status_ = "no AirPods paired with this machine";
+        spdlog::info("{}", status_);
+        publish_now();
+        return;
+    }
+
     ++attempts_;
-    spdlog::info("opening AAP channel to {} (attempt {})", opts_.mac, attempts_);
-    const ConnectResult r = session_->open(opts_.mac);
+    spdlog::info("opening AAP channel to {} (attempt {})", mac_, attempts_);
+    const ConnectResult r = session_->open(mac_);
 
     if (!r) {
         status_ = std::string(stage_name(r.reached)) + ": " + r.diagnosis;
@@ -291,7 +317,7 @@ long long Pump::battery_age_ms() const
 State Pump::snapshot() const
 {
     State s;
-    s.address = opts_.mac;
+    s.address = mac_;
     s.status  = status_;
 
     if (!session_) return s;
