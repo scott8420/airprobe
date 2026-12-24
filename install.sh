@@ -41,6 +41,16 @@ for a in "$@"; do
 done
 set -- ${rel_args[@]+"${rel_args[@]}"}
 
+# A build-release/ made in another folder (the project moved) makes CMake refuse.
+# It is only a build folder: start it fresh.
+if [ "$RELEASE" = 1 ] && [ -f "$ROOT/build-release/CMakeCache.txt" ]; then
+    was="$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$ROOT/build-release/CMakeCache.txt")"
+    if [ "$(realpath -m "$was")" != "$(realpath "$ROOT")" ]; then
+        echo "build-release/ was made for $was -- starting it fresh"
+        rm -rf "$ROOT/build-release"
+    fi
+fi
+
 UUID="airprobe@scott8420.github.io"
 SRC="$ROOT/shell-extension/$UUID"
 DEST="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$UUID"
