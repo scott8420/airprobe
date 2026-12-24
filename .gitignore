@@ -6,3 +6,4 @@ compile_commands.json
 
 # captures carry device addresses -- never commit them
 *.cap
+/build-release/

@@ -5,6 +5,7 @@
 # the airprobed user service and the GNOME Shell tile.
 #
 #   ./install.sh install              both, in the order that works
+#   ./install.sh install --release   build an optimised copy in build-release/, install that
 #   ./install.sh uninstall            both
 #   ./install.sh status               what is installed, enabled, running
 #
@@ -30,6 +31,16 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# --release (see above) may go anywhere on the line: note it, drop it from the
+# options the rest of this script reads.
+RELEASE=0
+BUILD_TREE=build
+rel_args=()
+for a in "$@"; do
+    if [ "$a" = --release ]; then RELEASE=1; BUILD_TREE=build-release; else rel_args+=("$a"); fi
+done
+set -- ${rel_args[@]+"${rel_args[@]}"}
+
 UUID="airprobe@scott8420.github.io"
 SRC="$ROOT/shell-extension/$UUID"
 DEST="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$UUID"
@@ -37,7 +48,7 @@ DEST="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$UUID"
 # The daemon side. All four destinations are fixed by systemd and D-Bus
 # convention, not chosen by us -- which is most of the argument for putting
 # them in a script instead of a README nobody re-reads.
-BINARY_SRC="$ROOT/build/daemon/airprobed"
+BINARY_SRC="$ROOT/$BUILD_TREE/daemon/airprobed"
 BINARY_DEST="$HOME/.local/bin/airprobed"
 UNIT_SRC="$ROOT/packaging/airprobed.service"
 UNIT_DEST="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/airprobed.service"
@@ -238,6 +249,12 @@ current_mac() {
 do_daemon_install() {
     local mac="${1:-}"
 
+    if [[ $RELEASE == 1 ]]; then
+        [[ "${SKIP_DEPS:-0}" == 1 ]] || "$ROOT/build.sh" --deps
+        cmake -S "$ROOT" -B "$ROOT/build-release" -DCMAKE_BUILD_TYPE=Release
+        cmake --build "$ROOT/build-release" --target airprobed -j"$(nproc)"
+    fi
+
     # ExecStart points at ~/.local/bin, so a tree that has not been built has
     # nothing to install and should say so here rather than at first start.
     [[ -x "$BINARY_SRC" ]] || die "not built: $BINARY_SRC  (run ./build.sh)"
@@ -340,8 +357,10 @@ do_status() {
         # Same lesson as `diff` for the extension: after a rebuild, the thing
         # running is whatever was last COPIED, and "I fixed that" against a
         # stale binary is an expensive hour.
-        if [[ -x "$BINARY_SRC" ]] && ! cmp -s "$BINARY_SRC" "$BINARY_DEST"; then
-            red "  installed binary differs from build/ -- re-run daemon-install"
+        # (An install from build-release/ is not stale: it only has to match one.)
+        if [[ -x "$BINARY_SRC" ]] && ! cmp -s "$BINARY_SRC" "$BINARY_DEST" \
+           && ! cmp -s "$ROOT/build-release/daemon/airprobed" "$BINARY_DEST"; then
+            red "  installed binary differs from $BUILD_TREE/ -- re-run daemon-install"
         fi
     else
         note "binary NOT installed (run: ./install.sh daemon-install)"
@@ -414,7 +433,7 @@ case "${1:-}" in
     diff)                do_diff ;;
     adopt-version)       adopt_version ;;
     *)
-        sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \?//'
+        sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \?//'
         exit 2
         ;;
 esac
